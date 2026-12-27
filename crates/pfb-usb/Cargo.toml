@@ -1,0 +1,14 @@
+[package]
+name = "pfb-usb"
+description = "Cross-platform USB transport for Power Fastboot built on nusb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nusb.workspace = true
+pfb-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true

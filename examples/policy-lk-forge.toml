@@ -1,0 +1,35 @@
+# Example safety policy for bootloader / kernel development workflows.
+#
+# Place this file as `.fastboot-policy.toml` at your project root (or pass
+# `--policy <path>` / `POWER_FASTBOOT_POLICY=<path>`). When no policy file is
+# present, `power-fastboot` imposes zero device-specific restrictions.
+
+name = "lk-forge-safe"
+version = 1
+
+# Partitions hard-blocked from `flash` and `erase` before any USB transfer.
+protected_partitions = [
+    "lk_b",
+    "preloader",
+    "preloader_a",
+    "preloader_b",
+]
+
+# CLI flags hard-blocked before any USB transfer.
+forbid_flags = [
+    "disable_verification",
+]
+
+# Flashing a non-protected partition in userspace fastbootd:
+#   "allow" | "warn" | "deny"
+fastbootd_normal_flash = "warn"
+
+# Commands blocked while the device is in AEE Fastboot or userspace fastbootd.
+bootloader_only_commands = [
+    "boot",
+    "oem",
+]
+
+# Optional substrings matched against `version-bootloader` to classify
+# CustomBootloader mode (empty by default).
+custom_bootloader_markers = []

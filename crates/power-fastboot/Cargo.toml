@@ -1,0 +1,30 @@
+[package]
+name = "power-fastboot"
+description = "Next-generation cross-platform Rust Fastboot CLI with pluggable safety policies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "power-fastboot"
+path = "src/main.rs"
+
+[features]
+default = ["guard"]
+guard = ["dep:toml"]
+mtk-diag = ["dep:pfb-diag"]
+
+[dependencies]
+clap.workspace = true
+pfb-diag = { workspace = true, optional = true }
+pfb-proto.workspace = true
+pfb-usb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"

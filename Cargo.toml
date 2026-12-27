@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pfb-proto",
+    "crates/pfb-usb",
+    "crates/pfb-diag",
+    "crates/power-fastboot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MengWanYu/power-fastboot"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+nusb = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+pfb-proto = { path = "crates/pfb-proto" }
+pfb-usb = { path = "crates/pfb-usb" }
+pfb-diag = { path = "crates/pfb-diag" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -48,6 +48,12 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
+      - name: Clippy (guard only)
+        run: cargo clippy -p power-fastboot --all-targets --no-default-features --features guard -- -D warnings
+
+      - name: Clippy (mtk-diag only)
+        run: cargo clippy -p power-fastboot --all-targets --no-default-features --features mtk-diag -- -D warnings
+
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -56,6 +62,12 @@ jobs:
 
       - name: Test (no default features)
         run: cargo test --workspace --no-default-features
+
+      - name: Test (guard only)
+        run: cargo test -p power-fastboot --no-default-features --features guard
+
+      - name: Test (mtk-diag only)
+        run: cargo test -p power-fastboot --no-default-features --features mtk-diag
 
       - name: Test (all features)
         run: cargo test --workspace --all-features

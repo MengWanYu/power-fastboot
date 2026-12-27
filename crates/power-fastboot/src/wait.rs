@@ -49,7 +49,11 @@ pub fn evaluate_wait_outcome(
     }
 }
 
-/// Poll for a Fastboot device until online or `timeout_secs` elapses.
+/// Passively poll USB enumeration until a matching Fastboot interface appears,
+/// then perform a single brief read-only `status` probe and release the handle.
+///
+/// While waiting, this function NEVER opens or claims any USB handle, allowing
+/// other tools or rebooting kernels to use the device without contention.
 pub fn wait_for_device(
     serial: Option<&str>,
     timeout_secs: u64,
@@ -59,19 +63,26 @@ pub fn wait_for_device(
 ) -> Result<WaitOutcome, AppError> {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(timeout_secs);
-    let poll_interval = Duration::from_millis(poll_ms.max(20));
+    let poll_interval = Duration::from_millis(poll_ms.max(50));
 
     loop {
+        // Passive OS-level USB enumeration only (zero handle open while absent).
         if let Ok(devices) = pfb_usb::list_devices() {
             if let Ok(selected) = pfb_usb::select_from_list(&devices, serial) {
+                // Single brief read-only probe; drop transport immediately afterward.
                 let open_opts = OpenOptions {
                     serial: Some(selected.serial.clone()),
-                    ..OpenOptions::default()
+                    probe_liveness: true,
+                    probe_timeout: Duration::from_millis(800),
+                    retry_backoffs: Vec::new(),
                 };
                 if let Ok(transport) = UsbTransport::open(&open_opts) {
                     let usb_serial = transport.info().serial.clone();
-                    let mut client = FastbootClient::new(transport);
-                    if let Ok(status) = client.status(Some(&usb_serial), custom_markers) {
+                    let mut client =
+                        FastbootClient::new(transport).with_cmd_timeout(Duration::from_secs(3));
+                    let status_res = client.status(Some(&usb_serial), custom_markers);
+                    drop(client);
+                    if let Ok(status) = status_res {
                         return Ok(evaluate_wait_outcome(status, expect_slot, start.elapsed()));
                     }
                 }

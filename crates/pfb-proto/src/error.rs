@@ -27,11 +27,9 @@ pub enum ProtoError {
         info: Vec<String>,
     },
 
-    /// Android Sparse image detected during M1 raw flash path.
-    #[error(
-        "Android Sparse image detected (magic 0x{magic:08X}); native sparse splitting is planned for M3 — provide a raw image or wait for M3 sparse support"
-    )]
-    SparseImageUnsupported { magic: u32 },
+    /// Error parsing or splitting an Android Sparse image.
+    #[error("sparse image error: {0}")]
+    Sparse(String),
 
     /// Invalid caller argument.
     #[error("invalid argument: {0}")]

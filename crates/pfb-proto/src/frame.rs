@@ -15,8 +15,9 @@ pub enum ResponseFrame {
     Info(String),
     /// Multi-line text line (`TEXT<msg>`).
     Text(String),
-    /// Data phase ready (`DATA<hex8>`).
-    Data(u32),
+    /// Data phase ready (`DATA<hex8>`), with optional inline trailing payload bytes
+    /// if a bootloader coalesced `DATA` and bulk payload into a single USB packet.
+    Data { len: u32, trailing: Vec<u8> },
 }
 
 /// Aggregated response from a completed Fastboot command.
@@ -40,25 +41,44 @@ pub fn parse_frame(raw: &[u8]) -> Result<ResponseFrame, ProtoError> {
     }
 
     let prefix = &raw[..4];
-    let payload_bytes = trim_trailing_nuls(&raw[4..]);
-    let payload = String::from_utf8_lossy(payload_bytes).into_owned();
 
     match prefix {
-        b"OKAY" => Ok(ResponseFrame::Okay(payload)),
-        b"FAIL" => Ok(ResponseFrame::Fail(payload)),
-        b"INFO" => Ok(ResponseFrame::Info(payload)),
-        b"TEXT" => Ok(ResponseFrame::Text(payload)),
+        b"OKAY" => {
+            let payload = String::from_utf8_lossy(trim_trailing_nuls(&raw[4..])).into_owned();
+            Ok(ResponseFrame::Okay(payload))
+        }
+        b"FAIL" => {
+            let payload = String::from_utf8_lossy(trim_trailing_nuls(&raw[4..])).into_owned();
+            Ok(ResponseFrame::Fail(payload))
+        }
+        b"INFO" => {
+            let payload = String::from_utf8_lossy(trim_trailing_nuls(&raw[4..])).into_owned();
+            Ok(ResponseFrame::Info(payload))
+        }
+        b"TEXT" => {
+            let payload = String::from_utf8_lossy(trim_trailing_nuls(&raw[4..])).into_owned();
+            Ok(ResponseFrame::Text(payload))
+        }
         b"DATA" => {
-            let trimmed = payload.trim();
-            if trimmed.len() != 8 {
+            let rest = &raw[4..];
+            if rest.len() < 8 {
+                let got = String::from_utf8_lossy(trim_trailing_nuls(rest));
                 return Err(ProtoError::Protocol(format!(
-                    "DATA frame must carry 8 hex digits, got `{trimmed}`"
+                    "DATA frame must carry 8 hex digits, got `{got}`"
                 )));
             }
-            let len = u32::from_str_radix(trimmed, 16).map_err(|e| {
-                ProtoError::Protocol(format!("invalid DATA length `{trimmed}`: {e}"))
+            let hex_str = std::str::from_utf8(&rest[..8])
+                .map_err(|e| ProtoError::Protocol(format!("non-UTF8 DATA length header: {e}")))?;
+            let len = u32::from_str_radix(hex_str.trim(), 16).map_err(|e| {
+                ProtoError::Protocol(format!("invalid DATA length `{hex_str}`: {e}"))
             })?;
-            Ok(ResponseFrame::Data(len))
+            // Preserve any coalesced payload bytes when not just NUL padding.
+            let trailing = if rest.len() > 8 && rest[8..].iter().any(|&b| b != 0) {
+                rest[8..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(ResponseFrame::Data { len, trailing })
         }
         other => Err(ProtoError::Protocol(format!(
             "unknown response prefix `{}`",
@@ -78,8 +98,6 @@ fn trim_trailing_nuls(mut bytes: &[u8]) -> &[u8] {
 ///
 /// Bootloaders commonly emit lines with leading tabs/spaces and colon-qualified
 /// keys such as `\tpartition-size:lk_a: 1000000` or `is-userspace: no`.
-/// Splitting on the first `": "` preserves colons inside composite variable
-/// names, falling back to `rsplit_once(':')` when no space follows the colon.
 pub fn parse_getvar_all_lines(info_lines: &[String]) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     for line in info_lines {

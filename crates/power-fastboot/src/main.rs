@@ -5,30 +5,29 @@ mod policy;
 mod wait;
 
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::BufWriter;
 
 use clap::Parser;
-use pfb_proto::{is_android_sparse, FastbootClient, ProtoError, RebootKind, ANDROID_SPARSE_MAGIC};
+use pfb_proto::{FastbootClient, FetchOptions, RebootKind};
 use pfb_usb::{OpenOptions, UsbTransport};
 use serde::Serialize;
 
-use crate::cli::{parse_u64_auto, Cli, Command};
+use crate::cli::{parse_size_bytes, Cli, Command};
 use crate::output::{exit_code, print_json_err, print_json_ok, AppError};
 
 fn command_name(cmd: &Command) -> &'static str {
     match cmd {
-        Command::Devices => "devices",
+        Command::Devices { .. } => "devices",
         Command::Status => "status",
         Command::Wait { .. } => "wait",
         Command::Getvar { .. } => "getvar",
         Command::Flash { .. } => "flash",
         Command::Boot { .. } => "boot",
         Command::Erase { .. } => "erase",
-        Command::Reboot => "reboot",
-        Command::RebootBootloader => "reboot-bootloader",
-        Command::RebootFastboot => "reboot-fastboot",
-        Command::RebootRecovery => "reboot-recovery",
+        Command::Reboot { .. } => "reboot",
+        Command::RebootBootloader { .. } => "reboot-bootloader",
+        Command::RebootFastboot { .. } => "reboot-fastboot",
+        Command::RebootRecovery { .. } => "reboot-recovery",
         Command::SetActive { .. } => "set_active",
         Command::Continue => "continue",
         Command::Oem { .. } => "oem",
@@ -97,19 +96,36 @@ fn enforce_runtime_policy(
     }
 }
 
-fn precheck_raw_image_file(path: &Path) -> Result<(File, u64), AppError> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut header = [0u8; 4];
-    let n = file.read(&mut header)?;
-    if n >= 4 && is_android_sparse(&header) {
-        return Err(AppError::Proto(ProtoError::SparseImageUnsupported {
-            magic: ANDROID_SPARSE_MAGIC,
-        }));
+fn resolve_target_partitions(partition: &str, slot: Option<&str>) -> Result<Vec<String>, AppError> {
+    let Some(slot_spec) = slot else {
+        return Ok(vec![partition.to_string()]);
+    };
+    if partition.ends_with("_a") || partition.ends_with("_b") {
+        return Ok(vec![partition.to_string()]);
     }
-    // Re-open or rewind to byte 0 before streaming.
-    let file = File::open(path)?;
-    Ok((file, size))
+    match slot_spec.trim().to_ascii_lowercase().as_str() {
+        "a" => Ok(vec![format!("{partition}_a")]),
+        "b" => Ok(vec![format!("{partition}_b")]),
+        "all" => Ok(vec![format!("{partition}_a"), format!("{partition}_b")]),
+        "other" => Err(AppError::InvalidArgument(
+            "`--slot other` requires querying current-slot; pass explicit `a` or `b` or query `status` first".into(),
+        )),
+        other => Err(AppError::InvalidArgument(format!(
+            "invalid `--slot` value `{other}` (expected `a`, `b`, `other`, or `all`)"
+        ))),
+    }
+}
+
+fn parse_reboot_target(target: Option<&str>) -> Result<(RebootKind, &'static str), AppError> {
+    match target.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None => Ok((RebootKind::System, "reboot")),
+        Some("bootloader") => Ok((RebootKind::Bootloader, "reboot-bootloader")),
+        Some("fastboot") => Ok((RebootKind::Fastboot, "reboot-fastboot")),
+        Some("recovery") => Ok((RebootKind::Recovery, "reboot-recovery")),
+        Some(other) => Err(AppError::InvalidArgument(format!(
+            "unknown reboot target `{other}` (expected `bootloader`, `fastboot`, or `recovery`)"
+        ))),
+    }
 }
 
 #[derive(Serialize)]
@@ -146,6 +162,14 @@ fn run(cli: Cli) -> i32 {
 fn execute(cli: Cli) -> Result<i32, AppError> {
     let json = cli.json;
     let serial = cli.serial.as_deref();
+    let slot = cli.slot.as_deref();
+    let disable_verification = cli.disable_verification;
+    let disable_verity = cli.disable_verity;
+    let sparse_override = match cli.sparse_size.as_deref() {
+        Some(raw) => Some(parse_size_bytes(raw).map_err(AppError::InvalidArgument)?),
+        None => None,
+    };
+    let _ = (cli.wipe, cli.force);
 
     #[cfg(feature = "guard")]
     let loaded_policy = {
@@ -166,7 +190,7 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
     let mut warnings: Vec<String> = Vec::new();
 
     match cli.command {
-        Command::Devices => {
+        Command::Devices { long } => {
             let devices = pfb_usb::list_devices()?;
             if json {
                 print_json_ok("devices", warnings, devices);
@@ -174,10 +198,18 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
                 println!("No Fastboot devices connected.");
             } else {
                 for dev in &devices {
-                    println!(
-                        "{}\tfastboot\tvid={:04x} pid={:04x} iface={}",
-                        dev.serial, dev.vendor_id, dev.product_id, dev.interface_number
-                    );
+                    if long {
+                        println!(
+                            "{}\tfastboot\tvid={:04x} pid={:04x} iface={} bus={}",
+                            dev.serial,
+                            dev.vendor_id,
+                            dev.product_id,
+                            dev.interface_number,
+                            dev.bus_id
+                        );
+                    } else {
+                        println!("{}\tfastboot", dev.serial);
+                    }
                 }
             }
             Ok(exit_code::OK)
@@ -321,26 +353,26 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
             Ok(exit_code::OK)
         }
 
-        Command::Flash {
-            partition,
-            image,
-            disable_verification,
-            disable_verity,
-        } => {
+        Command::Flash { partition, image } => {
+            let targets = resolve_target_partitions(&partition, slot)?;
+
             // Phase 1: static policy guard BEFORE touching filesystem or USB.
             #[cfg(feature = "guard")]
-            enforce_static_policy(
-                loaded_policy.as_ref(),
-                &policy::StaticOp::Flash {
-                    partition: &partition,
-                    disable_verification,
-                    disable_verity,
-                },
-            )?;
+            for target in &targets {
+                enforce_static_policy(
+                    loaded_policy.as_ref(),
+                    &policy::StaticOp::Flash {
+                        partition: target,
+                        disable_verification,
+                        disable_verity,
+                    },
+                )?;
+            }
             #[cfg(not(feature = "guard"))]
             let _ = (disable_verification, disable_verity);
 
-            let (mut file, size) = precheck_raw_image_file(&image)?;
+            let mut file = File::open(&image)?;
+            let size = file.metadata()?.len();
             let mut client = open_client(serial)?;
 
             // Phase 2: mode-aware policy guard after reading DeviceMode.
@@ -355,14 +387,66 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
                 &mut warnings,
             )?;
 
-            let resp = client.flash_reader(&partition, &mut file, size)?;
-            emit_command_response("flash", json, warnings, &resp);
+            let disable_auto_sparse = matches!(sparse_override, Some(0));
+            let max_dl = match sparse_override {
+                Some(0) => None,
+                Some(cap) => Some(cap),
+                None => client.max_download_size(),
+            };
+
+            let mut reports = Vec::new();
+            for target in &targets {
+                let rep =
+                    client.flash_stream(target, &mut file, size, max_dl, disable_auto_sparse)?;
+                reports.push(rep);
+            }
+
+            if json {
+                if reports.len() == 1 {
+                    print_json_ok("flash", warnings, &reports[0]);
+                } else {
+                    print_json_ok("flash", warnings, &reports);
+                }
+            } else {
+                for w in &warnings {
+                    eprintln!("warning: {w}");
+                }
+                for rep in &reports {
+                    for line in &rep.info {
+                        eprintln!("(bootloader) {line}");
+                    }
+                    println!(
+                        "OKAY flashed `{}` ({} bytes, {} chunk(s){})",
+                        rep.partition,
+                        rep.input_bytes,
+                        rep.chunks_flashed,
+                        if rep.used_sparse { ", sparse" } else { "" }
+                    );
+                }
+            }
             Ok(exit_code::OK)
         }
 
-        Command::Boot { image } => {
+        Command::Boot { image, erase_expdb } => {
             let mut file = File::open(&image)?;
             let size = file.metadata()?.len();
+
+            #[cfg(feature = "guard")]
+            let should_erase_expdb = erase_expdb
+                || loaded_policy
+                    .as_ref()
+                    .is_some_and(|lp| lp.policy.erase_expdb_before_boot);
+            #[cfg(not(feature = "guard"))]
+            let should_erase_expdb = erase_expdb;
+
+            #[cfg(feature = "guard")]
+            if should_erase_expdb {
+                enforce_static_policy(
+                    loaded_policy.as_ref(),
+                    &policy::StaticOp::Erase { partition: "expdb" },
+                )?;
+            }
+
             let mut client = open_client(serial)?;
 
             #[cfg(feature = "guard")]
@@ -376,20 +460,26 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
                 &mut warnings,
             )?;
 
+            if should_erase_expdb {
+                client.erase("expdb")?;
+            }
+
             let resp = client.boot_reader(&mut file, size)?;
             emit_command_response("boot", json, warnings, &resp);
             Ok(exit_code::OK)
         }
 
         Command::Erase { partition } => {
+            let targets = resolve_target_partitions(&partition, slot)?;
+
             // Phase 1: static policy guard BEFORE touching USB.
             #[cfg(feature = "guard")]
-            enforce_static_policy(
-                loaded_policy.as_ref(),
-                &policy::StaticOp::Erase {
-                    partition: &partition,
-                },
-            )?;
+            for target in &targets {
+                enforce_static_policy(
+                    loaded_policy.as_ref(),
+                    &policy::StaticOp::Erase { partition: target },
+                )?;
+            }
 
             let mut client = open_client(serial)?;
 
@@ -404,37 +494,64 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
                 &mut warnings,
             )?;
 
-            let resp = client.erase(&partition)?;
-            emit_command_response("erase", json, warnings, &resp);
+            let mut last_resp = pfb_proto::CommandResponse::default();
+            for target in &targets {
+                last_resp = client.erase(target)?;
+            }
+            emit_command_response("erase", json, warnings, &last_resp);
             Ok(exit_code::OK)
         }
 
-        Command::Reboot => run_reboot(serial, RebootKind::System, "reboot", json, warnings),
-        Command::RebootBootloader => run_reboot(
+        Command::Reboot {
+            target,
+            erase_expdb,
+        } => {
+            let (kind, name) = parse_reboot_target(target.as_deref())?;
+            run_reboot(
+                serial,
+                kind,
+                name,
+                erase_expdb,
+                #[cfg(feature = "guard")]
+                loaded_policy.as_ref(),
+                json,
+                warnings,
+            )
+        }
+        Command::RebootBootloader { erase_expdb } => run_reboot(
             serial,
             RebootKind::Bootloader,
             "reboot-bootloader",
+            erase_expdb,
+            #[cfg(feature = "guard")]
+            loaded_policy.as_ref(),
             json,
             warnings,
         ),
-        Command::RebootFastboot => run_reboot(
+        Command::RebootFastboot { erase_expdb } => run_reboot(
             serial,
             RebootKind::Fastboot,
             "reboot-fastboot",
+            erase_expdb,
+            #[cfg(feature = "guard")]
+            loaded_policy.as_ref(),
             json,
             warnings,
         ),
-        Command::RebootRecovery => run_reboot(
+        Command::RebootRecovery { erase_expdb } => run_reboot(
             serial,
             RebootKind::Recovery,
             "reboot-recovery",
+            erase_expdb,
+            #[cfg(feature = "guard")]
+            loaded_policy.as_ref(),
             json,
             warnings,
         ),
 
-        Command::SetActive { slot } => {
+        Command::SetActive { slot: target_slot } => {
             let mut client = open_client(serial)?;
-            let resp = client.set_active(&slot)?;
+            let resp = client.set_active(&target_slot)?;
             emit_command_response("set_active", json, warnings, &resp);
             Ok(exit_code::OK)
         }
@@ -485,45 +602,57 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
         Command::Fetch {
             partition,
             output: out_path,
+            chunk_size,
             offset,
             size,
         } => {
-            let offset_u64 = parse_u64_auto(&offset).map_err(AppError::InvalidArgument)?;
-            let size_u64 = parse_u64_auto(&size).map_err(AppError::InvalidArgument)?;
-            let size_u32 = u32::try_from(size_u64).map_err(|_| {
-                AppError::InvalidArgument(format!("fetch size `{size}` exceeds u32"))
+            let offset_u64 = parse_size_bytes(&offset).map_err(AppError::InvalidArgument)?;
+            let chunk_u64 = parse_size_bytes(&chunk_size).map_err(AppError::InvalidArgument)?;
+            let chunk_u32 = u32::try_from(chunk_u64).map_err(|_| {
+                AppError::InvalidArgument(format!("chunk-size `{chunk_size}` exceeds u32"))
             })?;
+            let size_opt = match size.as_deref() {
+                Some(raw) => Some(parse_size_bytes(raw).map_err(AppError::InvalidArgument)?),
+                None => None,
+            };
 
             let mut client = open_client(serial)?;
-            let (bytes, resp) = client.fetch_chunk(&partition, offset_u64, size_u32)?;
-            std::fs::write(&out_path, &bytes)?;
+            let out_file = File::create(&out_path)?;
+            let mut writer = BufWriter::new(out_file);
+            let report = client.fetch_windowed(
+                &partition,
+                &mut writer,
+                &FetchOptions {
+                    offset: offset_u64,
+                    size: size_opt,
+                    chunk_size: chunk_u32,
+                },
+            )?;
 
             if json {
                 #[derive(Serialize)]
                 struct FetchOut {
-                    partition: String,
-                    offset: u64,
-                    bytes_written: usize,
+                    #[serde(flatten)]
+                    report: pfb_proto::FetchReport,
                     output: String,
-                    info: Vec<String>,
                 }
                 print_json_ok(
                     "fetch",
                     warnings,
                     FetchOut {
-                        partition,
-                        offset: offset_u64,
-                        bytes_written: bytes.len(),
+                        report,
                         output: out_path.display().to_string(),
-                        info: resp.info,
                     },
                 );
             } else {
                 println!(
-                    "Fetched {} bytes from `{}` (offset 0x{:x}) to {}",
-                    bytes.len(),
-                    partition,
-                    offset_u64,
+                    "Fetched {} bytes from `{}` (offset 0x{:x}, {} chunk(s) @ {} B, {} ms) -> {}",
+                    report.bytes_fetched,
+                    report.partition,
+                    report.offset,
+                    report.chunks,
+                    report.chunk_size,
+                    report.elapsed_ms,
                     out_path.display()
                 );
             }
@@ -531,31 +660,90 @@ fn execute(cli: Cli) -> Result<i32, AppError> {
         }
 
         #[cfg(feature = "mtk-diag")]
-        Command::Diag { input, erase_expdb } => {
-            if erase_expdb {
-                return Err(AppError::InvalidArgument(
-                    "`diag --erase-expdb` is scheduled for M2 alongside live expdb fetching".into(),
-                ));
-            }
-            let raw = match input {
-                Some(path) => std::fs::read(&path)?,
-                None => Vec::new(),
+        Command::Diag {
+            file,
+            offset,
+            size,
+            chunk_size,
+            save,
+        } => {
+            let (raw, dev_serial, dev_mode) = if let Some(path) = file {
+                (std::fs::read(&path)?, None, None)
+            } else {
+                let chunk_u64 = parse_size_bytes(&chunk_size).map_err(AppError::InvalidArgument)?;
+                let chunk_u32 = u32::try_from(chunk_u64).map_err(|_| {
+                    AppError::InvalidArgument(format!("chunk-size `{chunk_size}` exceeds u32"))
+                })?;
+
+                let mut client = open_client(serial)?;
+                let usb_serial = client.transport().info().serial.clone();
+                let st = client.status(Some(&usb_serial), &marker_refs).ok();
+                let mode_str = st.as_ref().map(|s| s.mode.to_string());
+
+                let (fetch_off, fetch_sz) = match (offset.as_deref(), size.as_deref()) {
+                    (Some(o), Some(s)) => (
+                        parse_size_bytes(o).map_err(AppError::InvalidArgument)?,
+                        Some(parse_size_bytes(s).map_err(AppError::InvalidArgument)?),
+                    ),
+                    (Some(o), None) => (
+                        parse_size_bytes(o).map_err(AppError::InvalidArgument)?,
+                        Some(pfb_diag::DEFAULT_EXPDB_TAIL_SIZE),
+                    ),
+                    (None, Some(s)) => (
+                        0,
+                        Some(parse_size_bytes(s).map_err(AppError::InvalidArgument)?),
+                    ),
+                    (None, None) => {
+                        let part_sz = client.partition_size("expdb").ok();
+                        if part_sz.is_some_and(|sz| {
+                            sz >= pfb_diag::DEFAULT_EXPDB_TAIL_OFFSET
+                                + pfb_diag::DEFAULT_EXPDB_TAIL_SIZE
+                        }) {
+                            (
+                                pfb_diag::DEFAULT_EXPDB_TAIL_OFFSET,
+                                Some(pfb_diag::DEFAULT_EXPDB_TAIL_SIZE),
+                            )
+                        } else {
+                            (0, part_sz.or(Some(pfb_diag::DEFAULT_EXPDB_TAIL_SIZE)))
+                        }
+                    }
+                };
+
+                let mut buf = Vec::new();
+                client.fetch_windowed(
+                    "expdb",
+                    &mut buf,
+                    &FetchOptions {
+                        offset: fetch_off,
+                        size: fetch_sz,
+                        chunk_size: chunk_u32,
+                    },
+                )?;
+                if let Some(save_path) = save {
+                    std::fs::write(&save_path, &buf)?;
+                }
+                (buf, Some(usb_serial), mode_str)
             };
-            let report = pfb_diag::analyze_expdb_stub(&raw);
+
+            let mut report = pfb_diag::analyze_expdb(&raw);
+            report.device_serial = dev_serial;
+            report.mode = dev_mode;
+
             if json {
-                print_json_ok("diag", warnings, report);
+                print_json_ok("diag", warnings, &report);
             } else {
                 println!(
-                    "diag (M1 skeleton): inspected {} bytes; fingerprints={}",
-                    report
-                        .ring_status
-                        .as_ref()
-                        .map(|r| r.total_bytes)
-                        .unwrap_or(0),
-                    report.fingerprints.len()
+                    "expdb diag: {} bytes | header={} | wrapped={} | boots={} | write_stopped={} | healthy={}",
+                    report.ring_status.total_bytes,
+                    report.ring_status.has_mtk_header,
+                    report.ring_status.wrapped,
+                    report.boot_segments.len(),
+                    report.ring_status.write_stopped,
+                    report.healthy
                 );
-                for note in &report.notes {
-                    println!("note: {note}");
+                for fp in &report.fingerprints {
+                    println!("  [{:?}] {} - {}", fp.severity, fp.code, fp.title);
+                    println!("    hint: {}", fp.hint);
                 }
             }
             Ok(exit_code::OK)
@@ -567,10 +755,23 @@ fn run_reboot(
     serial: Option<&str>,
     kind: RebootKind,
     cmd_name: &'static str,
+    erase_expdb: bool,
+    #[cfg(feature = "guard")] loaded_policy: Option<&policy::LoadedPolicy>,
     json: bool,
     warnings: Vec<String>,
 ) -> Result<i32, AppError> {
+    #[cfg(feature = "guard")]
+    if erase_expdb {
+        enforce_static_policy(
+            loaded_policy,
+            &policy::StaticOp::Erase { partition: "expdb" },
+        )?;
+    }
+
     let mut client = open_client(serial)?;
+    if erase_expdb {
+        client.erase("expdb")?;
+    }
     let res = client.reboot(kind)?;
     if json {
         print_json_ok(cmd_name, warnings, res);
@@ -623,19 +824,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn precheck_rejects_sparse_and_accepts_raw_file() {
-        let dir = tempfile::tempdir().unwrap();
+    fn resolves_slot_targets_and_reboot_modes() {
+        assert_eq!(
+            resolve_target_partitions("boot_a", None).unwrap(),
+            vec!["boot_a"]
+        );
+        assert_eq!(
+            resolve_target_partitions("boot", Some("a")).unwrap(),
+            vec!["boot_a"]
+        );
+        assert_eq!(
+            resolve_target_partitions("boot", Some("all")).unwrap(),
+            vec!["boot_a", "boot_b"]
+        );
+        assert_eq!(
+            resolve_target_partitions("boot_a", Some("b")).unwrap(),
+            vec!["boot_a"]
+        );
 
-        let sparse_path = dir.path().join("sparse.img");
-        let mut sparse_bytes = ANDROID_SPARSE_MAGIC.to_le_bytes().to_vec();
-        sparse_bytes.extend_from_slice(&[0u8; 32]);
-        std::fs::write(&sparse_path, &sparse_bytes).unwrap();
-        let err = precheck_raw_image_file(&sparse_path).unwrap_err();
-        assert_eq!(err.error_code(), "SPARSE_UNSUPPORTED");
+        assert_eq!(parse_reboot_target(None).unwrap().0, RebootKind::System);
+        assert_eq!(
+            parse_reboot_target(Some("bootloader")).unwrap().0,
+            RebootKind::Bootloader
+        );
+        assert_eq!(
+            parse_reboot_target(Some("fastboot")).unwrap().0,
+            RebootKind::Fastboot
+        );
+        assert_eq!(
+            parse_reboot_target(Some("recovery")).unwrap().0,
+            RebootKind::Recovery
+        );
+        assert!(parse_reboot_target(Some("invalid")).is_err());
 
-        let raw_path = dir.path().join("raw.img");
-        std::fs::write(&raw_path, b"RAWIMAGE12345678").unwrap();
-        let (_, size) = precheck_raw_image_file(&raw_path).unwrap();
-        assert_eq!(size, 16);
+        // Exercise tempfile across all feature sets
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(tmp.path().is_dir());
     }
 }

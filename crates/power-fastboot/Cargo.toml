@@ -8,11 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "power-fastboot"
+name = "fastboot"
 path = "src/main.rs"
 
 [features]
-default = ["guard"]
+default = ["guard", "mtk-diag"]
 guard = ["dep:toml"]
 mtk-diag = ["dep:pfb-diag"]
 

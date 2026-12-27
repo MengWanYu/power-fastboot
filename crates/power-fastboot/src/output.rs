@@ -60,9 +60,7 @@ impl AppError {
             Self::Usb(pfb_usb::UsbError::MultipleDevices(_)) => "MULTIPLE_DEVICES",
             Self::Usb(_) => "USB_ERROR",
             Self::Proto(pfb_proto::ProtoError::RemoteFail { .. }) => "REMOTE_FAIL",
-            Self::Proto(pfb_proto::ProtoError::SparseImageUnsupported { .. }) => {
-                "SPARSE_UNSUPPORTED"
-            }
+            Self::Proto(pfb_proto::ProtoError::Sparse(_)) => "SPARSE_ERROR",
             Self::Proto(pfb_proto::ProtoError::Timeout) => "PROTOCOL_TIMEOUT",
             Self::Proto(pfb_proto::ProtoError::Disconnected(_)) => "DEVICE_DISCONNECTED",
             Self::Proto(_) => "PROTOCOL_ERROR",

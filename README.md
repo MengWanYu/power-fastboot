@@ -1,66 +1,79 @@
-# Power Fastboot (`power-fastboot`)
+# Power Fastboot (`fastboot`)
 
-A next-generation, cross-platform Rust Fastboot CLI and protocol library designed for speed, reliability, automation, and AI-agent friendliness.
+A next-generation, cross-platform Rust drop-in replacement for `fastboot` designed for speed, reliability, automation, and AI-agent friendliness.
 
-- **Universal core, zero device lock-in**: Runs out of the box as a drop-in superset of official `fastboot` on any Android, MediaTek, Qualcomm, U-Boot, or UEFI Fastboot device.
+- **100% drop-in `fastboot` binary**: Compiles directly to `fastboot` (`fastboot.exe` on Windows) so existing scripts, Makefiles, and workflows work unchanged.
+- **Universal core, zero device lock-in**: Works out of the box on any Android, MediaTek, Qualcomm, U-Boot, or UEFI Fastboot device.
 - **Pure-Rust USB (`nusb 0.2`)**: Native WinUSB / Linux `usbfs` / macOS IOKit without external `libusb` DLLs, with Windows WinUSB consecutive-command handle-race mitigation (read-only `getvar:version` pipeline probe + linear-backoff reopen).
-- **Pluggable safety guardrails (`guard` feature)**: Optional declarative `.fastboot-policy.toml` rules (protected partitions, forbidden flags, mode-aware `fastbootd` warnings, bootloader-only command guards). Zero restrictions when no policy is loaded, and completely removable at compile time with `--no-default-features`.
-- **Event-driven `wait` with slot-fallback detection**: Default `258s` timeout with `--expect-slot <a|b>` reporting `SLOT_FALLBACK` (exit code `3`).
-- **AI & automation first**: Compact `<= 15`-line top-level `--help` with progressive disclosure, global `--json` output, and deterministic exit codes.
+- **Native Android Sparse splitting & auto-sparsing**: Automatically splits oversized Android Sparse images (`0xED26FF3A`) and auto-encodes large raw images into sparse chunks respecting `max-download-size` (or `-S <size>`, disable with `-S 0`).
+- **Windowed `fetch` & `mtk-diag` forensics**: Streams partition reads in bounded windows (default `32 KiB`, auto-negotiating AOSP/MTK wire formats) and decodes MediaTek `expdb` 2 MiB `PL_LOG_STORE` wraparound rings, 10-boot write-stop detection, and structured AEE/kernel fault fingerprints.
+- **Pluggable safety guardrails (`guard` feature)**: Optional declarative `.fastboot-policy.toml` rules (protected partitions, forbidden flags, mode-aware `fastbootd` warnings, bootloader-only command guards). Zero restrictions when no policy is loaded, and removable at compile time with `--no-default-features`.
+- **Passive-enumeration `wait` with slot-fallback detection**: Default `258s` timeout using passive USB enumeration while offline (safe alongside other USB tools), with `--expect-slot <a|b>` reporting `SLOT_FALLBACK` (exit code `3`).
+- **AI & automation first**: Compact `<= 15`-line top-level `fastboot --help`, global `--json` output, and deterministic exit codes.
 
 ## Workspace Layout
 
 | Crate | Role |
 |---|---|
-| `crates/pfb-proto` | Pure Fastboot wire protocol (`OKAY`/`FAIL`/`INFO`/`TEXT`/`DATA`), `Transport` trait, `DeviceMode` classifier, `MockTransport` |
+| `crates/pfb-proto` | Pure Fastboot wire protocol (`OKAY`/`FAIL`/`INFO`/`TEXT`/`DATA`), native Android Sparse splitter/encoder, windowed `fetch`, `Transport` trait, `DeviceMode` classifier, `MockTransport` |
 | `crates/pfb-usb` | Cross-platform USB discovery (`0xFF/0x42/0x03`) and Bulk IN/OUT transport via `nusb 0.2` |
-| `crates/pfb-diag` | Optional diagnostics/forensics engine (M1 skeleton; M2 `expdb` ring & AEE fault fingerprints) |
-| `crates/power-fastboot` | CLI binary (`power-fastboot`) with optional `guard` and `mtk-diag` Cargo features |
+| `crates/pfb-diag` | Pure-Rust MediaTek `expdb` (`PL_LOG_STORE` ring) & AEE fault fingerprint diagnostics engine |
+| `crates/power-fastboot` | Drop-in `fastboot` CLI binary with optional `guard` and `mtk-diag` Cargo features (both enabled by default) |
 
 ## Quick Start
 
 ```bash
-# Build with default features (includes optional `guard` policy engine)
-cargo build --release
+# Build drop-in `fastboot` binary with default features (`guard` + `mtk-diag`)
+cargo build --release -p power-fastboot
 
-# Build minimal universal Fastboot without policy or diag features
-cargo build --release --no-default-features
+# Build minimal universal `fastboot` without policy or diag features
+cargo build --release -p power-fastboot --no-default-features
 
-# Build with all optional features (`guard` + `mtk-diag`)
-cargo build --release --all-features
+# Build with a single optional feature
+cargo build --release -p power-fastboot --no-default-features --features guard
+cargo build --release -p power-fastboot --no-default-features --features mtk-diag
 ```
 
 ### Common Commands
 
 ```bash
 # List connected Fastboot devices
-power-fastboot devices
-power-fastboot devices --json
+fastboot devices
+fastboot devices -l
+fastboot devices --json
 
 # Inspect strongly-typed DeviceMode, slot, download limit, and bootloader info
-power-fastboot status
-power-fastboot status --json
+fastboot status
+fastboot status --json
 
-# Wait for device online (default 258s timeout) and verify active slot
-power-fastboot wait --timeout 258 --expect-slot a --json
+# Wait for device online (default 258s timeout, passive USB enumeration while absent)
+fastboot wait --timeout 258 --expect-slot a --json
 
 # Read bootloader variables
-power-fastboot getvar product
-power-fastboot getvar all --json
+fastboot getvar product
+fastboot getvar all --json
 
-# Standard AOSP-compatible commands
-power-fastboot flash boot_a boot.img
-power-fastboot boot boot.img
-power-fastboot erase userdata
-power-fastboot set_active a
-power-fastboot oem device-info
-power-fastboot flashing get_unlock_ability
-power-fastboot reboot-bootloader
+# Standard AOSP-compatible commands (supports -s, --slot, -S, -w, --force, --disable-verity, --disable-verification)
+fastboot flash boot_a boot.img
+fastboot --slot a flash boot boot.img
+fastboot -S 128M flash super super.img
+fastboot boot boot.img --erase-expdb
+fastboot erase userdata
+fastboot set_active a
+fastboot oem device-info
+fastboot flashing get_unlock_ability
+fastboot reboot bootloader
+fastboot reboot-bootloader
+
+# Windowed partition fetch (default 32 KiB chunks) and expdb diagnostics
+fastboot fetch expdb expdb.bin --chunk-size 32K --json
+fastboot diag --json
+fastboot diag --file expdb.bin --json
 ```
 
 ## Optional Safety Policy (`guard`)
 
-When built with the `guard` feature (enabled by default), `power-fastboot` resolves a TOML policy in this order:
+When built with the `guard` feature (enabled by default), `fastboot` resolves a TOML policy in this order:
 
 1. `--no-policy` flag -> disables policy enforcement completely.
 2. `--policy <path>` CLI option.
@@ -81,12 +94,6 @@ Static rules (`protected_partitions`, `forbid_flags`) are evaluated **before any
 | `2` | Blocked by active safety policy (`POLICY_BLOCKED`) |
 | `3` | Active slot mismatch during `wait --expect-slot` (`SLOT_FALLBACK`) |
 | `4` | `wait` timed out (`WAIT_TIMEOUT`) |
-
-## Roadmap
-
-- **M1 (Current)**: 4-crate workspace, `pfb-proto` + `pfb-usb` (`nusb 0.2` + WinUSB probe/retry), core CLI, `status`, `258s` `wait` + `SLOT_FALLBACK`, optional `guard` policy engine, `pfb-diag` skeleton, dual-platform CI.
-- **M2**: Native 32 KiB windowed `fetch`, `pfb-diag` 2 MiB `expdb` ring parser / 10-boot write-stop detector / AEE fault fingerprint library, `--erase-expdb`.
-- **M3**: Native Android Sparse image splitting (`android-sparse-image`), custom bootloader handshake extensions, multi-platform release binaries.
 
 ## License
 

@@ -49,6 +49,10 @@ pub struct SafetyPolicy {
     /// Optional markers matched against `version-bootloader` for `CustomBootloader`.
     #[serde(default)]
     pub custom_bootloader_markers: Vec<String>,
+
+    /// Automatically erase `expdb` before `fastboot boot` (default: false).
+    #[serde(default)]
+    pub erase_expdb_before_boot: bool,
 }
 
 /// Origin from which a [`SafetyPolicy`] was loaded.

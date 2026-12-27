@@ -8,5 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+android-sparse-image.workspace = true
 serde.workspace = true
 thiserror.workspace = true

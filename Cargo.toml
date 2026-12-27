@@ -8,13 +8,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/MengWanYu/power-fastboot"
 
 [workspace.dependencies]
+android-sparse-image = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 nusb = "0.2"
 serde = { version = "1", features = ["derive"] }

@@ -2,7 +2,7 @@
 #
 # Place this file as `.fastboot-policy.toml` at your project root (or pass
 # `--policy <path>` / `POWER_FASTBOOT_POLICY=<path>`). When no policy file is
-# present, `power-fastboot` imposes zero device-specific restrictions.
+# present, `fastboot` imposes zero device-specific restrictions.
 
 name = "lk-forge-safe"
 version = 1
@@ -33,3 +33,7 @@ bootloader_only_commands = [
 # Optional substrings matched against `version-bootloader` to classify
 # CustomBootloader mode (empty by default).
 custom_bootloader_markers = []
+
+# Optional: automatically erase `expdb` before `fastboot boot` to avoid
+# MediaTek PL_LOG_STORE 10-boot write-stop (default: false).
+erase_expdb_before_boot = false

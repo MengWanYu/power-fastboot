@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::time::Duration;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::device_mode::{build_device_status, DeviceStatus};
+use crate::device_mode::{build_device_status, parse_fastboot_size, DeviceStatus};
 use crate::frame::{parse_frame, parse_getvar_all_lines, CommandResponse, ResponseFrame};
-use crate::{ProtoError, ANDROID_SPARSE_MAGIC};
+use crate::sparse::{
+    is_android_sparse, plan_raw_splits, plan_sparse_splits, SplitReader, DEFAULT_SPARSE_LIMIT,
+};
+use crate::ProtoError;
 
 /// Default timeout for standard Fastboot control commands.
 pub const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,8 +21,11 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// disconnect/timeout as a successful reboot.
 pub const DEFAULT_REBOOT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default chunk size for windowed `fetch` (32 KiB).
+pub const DEFAULT_FETCH_CHUNK_SIZE: u32 = 32 * 1024;
+
 /// Maximum size of a single Fastboot response frame buffer.
-pub const RESPONSE_BUF_SIZE: usize = 256;
+pub const RESPONSE_BUF_SIZE: usize = 512;
 
 /// Chunk size used when streaming image payloads to the transport.
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -106,10 +112,67 @@ pub struct RebootResult {
     pub info: Vec<String>,
 }
 
-/// Check whether the leading bytes match the Android Sparse image magic (`0xED26FF3A` LE).
-pub fn is_android_sparse(header: &[u8]) -> bool {
-    header.len() >= 4
-        && u32::from_le_bytes([header[0], header[1], header[2], header[3]]) == ANDROID_SPARSE_MAGIC
+/// Wire syntax variants for Fastboot `fetch` across AOSP and vendor bootloaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchWireFormat {
+    /// Standard AOSP 3-arg hex with `0x`: `fetch:<part>:0x<offset>:0x<size>`.
+    AospHex0x,
+    /// 3-arg plain hex without `0x`: `fetch:<part>:<offset>:<size>`.
+    PlainHex,
+    /// Offset via `getvar:zofs:<offset_hex8>` followed by `fetch:<part>`.
+    ZofsThenFetch,
+}
+
+/// Parameters controlling a windowed `fetch` transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// Starting byte offset inside the partition.
+    pub offset: u64,
+    /// Total bytes to fetch (`None` queries `getvar:partition-size:<part>`).
+    pub size: Option<u64>,
+    /// Window size per `fetch` request (default 32 KiB).
+    pub chunk_size: u32,
+}
+
+impl Default for FetchOptions {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            size: None,
+            chunk_size: DEFAULT_FETCH_CHUNK_SIZE,
+        }
+    }
+}
+
+/// Summary report returned after a completed windowed `fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReport {
+    pub partition: String,
+    pub offset: u64,
+    pub bytes_fetched: u64,
+    pub chunks: usize,
+    pub chunk_size: u32,
+    pub elapsed_ms: u64,
+    pub wire_format: FetchWireFormat,
+}
+
+/// Summary report returned after a raw or sparse-split `flash` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashReport {
+    pub partition: String,
+    pub input_bytes: u64,
+    pub chunks_flashed: usize,
+    pub used_sparse: bool,
+    pub info: Vec<String>,
+    pub text: Vec<String>,
+}
+
+struct DataHeader {
+    len: u32,
+    trailing: Vec<u8>,
+    info: Vec<String>,
+    text: Vec<String>,
 }
 
 /// High-level Fastboot protocol client parameterized over a [`Transport`].
@@ -195,7 +258,7 @@ impl<T: Transport> FastbootClient<T> {
                         info,
                     });
                 }
-                ResponseFrame::Data(len) => {
+                ResponseFrame::Data { len, .. } => {
                     return Err(ProtoError::Protocol(format!(
                         "unexpected DATA({len:#x}) response for command `{command}`"
                     )));
@@ -208,14 +271,21 @@ impl<T: Transport> FastbootClient<T> {
         &mut self,
         command: &str,
         timeout: Duration,
-    ) -> Result<(u32, Vec<String>, Vec<String>), ProtoError> {
+    ) -> Result<DataHeader, ProtoError> {
         let mut info = Vec::new();
         let mut text = Vec::new();
         loop {
             match self.read_frame(timeout)? {
                 ResponseFrame::Info(msg) => info.push(msg),
                 ResponseFrame::Text(msg) => text.push(msg),
-                ResponseFrame::Data(len) => return Ok((len, info, text)),
+                ResponseFrame::Data { len, trailing } => {
+                    return Ok(DataHeader {
+                        len,
+                        trailing,
+                        info,
+                        text,
+                    });
+                }
                 ResponseFrame::Fail(message) => {
                     return Err(ProtoError::RemoteFail {
                         command: command.to_string(),
@@ -268,6 +338,22 @@ impl<T: Transport> FastbootClient<T> {
         let resp = self.send_command("getvar:all")?;
         let vars = parse_getvar_all_lines(&resp.info);
         Ok((vars, resp))
+    }
+
+    /// Query `max-download-size` from the device, returning `None` if unsupported.
+    pub fn max_download_size(&mut self) -> Option<u64> {
+        self.getvar("max-download-size")
+            .ok()
+            .and_then(|v| parse_fastboot_size(&v))
+            .filter(|&n| n > 0)
+    }
+
+    /// Query `partition-size:<partition>` from the device.
+    pub fn partition_size(&mut self, partition: &str) -> Result<u64, ProtoError> {
+        let raw = self.getvar(&format!("partition-size:{partition}"))?;
+        parse_fastboot_size(&raw).ok_or_else(|| {
+            ProtoError::Protocol(format!("invalid partition-size for `{partition}`: `{raw}`"))
+        })
     }
 
     /// Query device status via `getvar:all`, falling back to individual targeted
@@ -356,7 +442,7 @@ impl<T: Transport> FastbootClient<T> {
                         info,
                     });
                 }
-                Ok(ResponseFrame::Data(len)) => {
+                Ok(ResponseFrame::Data { len, .. }) => {
                     return Err(ProtoError::Protocol(format!(
                         "unexpected DATA({len:#x}) during `{cmd}`"
                     )));
@@ -384,7 +470,12 @@ impl<T: Transport> FastbootClient<T> {
         let cmd = format!("download:{size:08x}");
         self.transport.write_all(cmd.as_bytes(), self.cmd_timeout)?;
 
-        let (data_len, mut info, mut text) = self.read_until_data(&cmd, self.cmd_timeout)?;
+        let DataHeader {
+            len: data_len,
+            trailing: _trailing,
+            mut info,
+            mut text,
+        } = self.read_until_data(&cmd, self.cmd_timeout)?;
         if data_len != size {
             return Err(ProtoError::SizeMismatch {
                 expected: u64::from(size),
@@ -435,63 +526,149 @@ impl<T: Transport> FastbootClient<T> {
         self.download_reader(&mut cursor, size)
     }
 
-    /// Stream a raw image from `reader` and flash it to `partition`.
+    /// Flash a seekable image (raw or Android Sparse) to `partition`.
     ///
-    /// Rejects Android Sparse images (`0xED26FF3A`) with [`ProtoError::SparseImageUnsupported`]
-    /// prior to issuing any Fastboot wire commands.
-    pub fn flash_reader<R: Read>(
+    /// - Existing Android Sparse images (`0xED26FF3A`) exceeding `max_download_size`
+    ///   are automatically split into multiple valid sub-sparse transfers.
+    /// - Raw images exceeding `max_download_size` (unless `disable_auto_sparse` is
+    ///   true) are automatically encoded into Android Sparse chunks and streamed.
+    /// - Small raw images or images with `disable_auto_sparse` stream directly.
+    pub fn flash_stream<R: Read + Seek>(
         &mut self,
         partition: &str,
         reader: &mut R,
         size: u64,
-    ) -> Result<CommandResponse, ProtoError> {
+        max_download_size: Option<u64>,
+        disable_auto_sparse: bool,
+    ) -> Result<FlashReport, ProtoError> {
         if partition.is_empty() {
             return Err(ProtoError::InvalidArgument(
                 "partition name must not be empty".into(),
             ));
         }
 
-        // Peek leading bytes to reject Android Sparse images before sending anything on USB.
-        let peek_len = (size.min(4)) as usize;
-        let mut header = vec![0u8; peek_len];
-        if peek_len > 0 {
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ProtoError::Io(format!("seek image start failed: {e}")))?;
+        let mut magic = [0u8; 4];
+        let magic_n = if size >= 4 {
             reader
-                .read_exact(&mut header)
-                .map_err(|e| ProtoError::Io(format!("failed reading image header: {e}")))?;
-            if is_android_sparse(&header) {
-                return Err(ProtoError::SparseImageUnsupported {
-                    magic: ANDROID_SPARSE_MAGIC,
-                });
+                .read_exact(&mut magic)
+                .map_err(|e| ProtoError::Io(format!("read image header failed: {e}")))?;
+            4
+        } else {
+            0
+        };
+        let input_is_sparse = magic_n == 4 && is_android_sparse(&magic);
+
+        let limit = max_download_size
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_SPARSE_LIMIT);
+
+        let mut all_info = Vec::new();
+        let mut all_text = Vec::new();
+
+        if input_is_sparse && size > limit {
+            let splits = plan_sparse_splits(reader, limit)?;
+            let count = splits.len();
+            for split in &splits {
+                let split_size = u32::try_from(split.sparse_size()).map_err(|_| {
+                    ProtoError::Sparse(format!(
+                        "sparse split size {} exceeds u32",
+                        split.sparse_size()
+                    ))
+                })?;
+                let mut sr = SplitReader::new(reader, size, split);
+                let mut dl = self.download_reader(&mut sr, split_size)?;
+                let mut fl =
+                    self.send_command_with_timeout(&format!("flash:{partition}"), self.io_timeout)?;
+                all_info.append(&mut dl.info);
+                all_text.append(&mut dl.text);
+                all_info.append(&mut fl.info);
+                all_text.append(&mut fl.text);
             }
+            return Ok(FlashReport {
+                partition: partition.to_string(),
+                input_bytes: size,
+                chunks_flashed: count,
+                used_sparse: true,
+                info: all_info,
+                text: all_text,
+            });
         }
 
+        if !input_is_sparse && !disable_auto_sparse && size > limit {
+            let splits = plan_raw_splits(size, limit)?;
+            let count = splits.len();
+            for split in &splits {
+                let split_size = u32::try_from(split.sparse_size()).map_err(|_| {
+                    ProtoError::Sparse(format!(
+                        "auto-sparse split size {} exceeds u32",
+                        split.sparse_size()
+                    ))
+                })?;
+                let mut sr = SplitReader::new(reader, size, split);
+                let mut dl = self.download_reader(&mut sr, split_size)?;
+                let mut fl =
+                    self.send_command_with_timeout(&format!("flash:{partition}"), self.io_timeout)?;
+                all_info.append(&mut dl.info);
+                all_text.append(&mut dl.text);
+                all_info.append(&mut fl.info);
+                all_text.append(&mut fl.text);
+            }
+            return Ok(FlashReport {
+                partition: partition.to_string(),
+                input_bytes: size,
+                chunks_flashed: count,
+                used_sparse: true,
+                info: all_info,
+                text: all_text,
+            });
+        }
+
+        // Direct single download + flash (small raw, or small sparse fitting in one transfer).
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ProtoError::Io(format!("rewind image failed: {e}")))?;
         let size_u32 = u32::try_from(size).map_err(|_| {
             ProtoError::InvalidArgument(format!(
-                "raw image size {size} bytes exceeds single Fastboot download limit (4 GiB)"
+                "image size {size} bytes exceeds single Fastboot download limit (4 GiB)"
             ))
         })?;
-
-        let mut chained = std::io::Cursor::new(header).chain(reader);
-        let mut dl_resp = self.download_reader(&mut chained, size_u32)?;
-        let mut flash_resp =
+        let mut dl = self.download_reader(reader, size_u32)?;
+        let mut fl =
             self.send_command_with_timeout(&format!("flash:{partition}"), self.io_timeout)?;
-        dl_resp.info.append(&mut flash_resp.info);
-        dl_resp.text.append(&mut flash_resp.text);
-        Ok(CommandResponse {
-            message: flash_resp.message,
-            info: dl_resp.info,
-            text: dl_resp.text,
+        all_info.append(&mut dl.info);
+        all_text.append(&mut dl.text);
+        all_info.append(&mut fl.info);
+        all_text.append(&mut fl.text);
+
+        Ok(FlashReport {
+            partition: partition.to_string(),
+            input_bytes: size,
+            chunks_flashed: 1,
+            used_sparse: input_is_sparse,
+            info: all_info,
+            text: all_text,
         })
     }
 
-    /// Convenience wrapper around [`Self::flash_reader`] for an in-memory raw image.
+    /// Convenience wrapper around [`Self::flash_stream`] for an in-memory image.
     pub fn flash_bytes(
         &mut self,
         partition: &str,
         data: &[u8],
-    ) -> Result<CommandResponse, ProtoError> {
+        max_download_size: Option<u64>,
+        disable_auto_sparse: bool,
+    ) -> Result<FlashReport, ProtoError> {
         let mut cursor = std::io::Cursor::new(data);
-        self.flash_reader(partition, &mut cursor, data.len() as u64)
+        self.flash_stream(
+            partition,
+            &mut cursor,
+            data.len() as u64,
+            max_download_size,
+            disable_auto_sparse,
+        )
     }
 
     /// Download a boot image and execute `boot`.
@@ -548,9 +725,14 @@ impl<T: Transport> FastbootClient<T> {
     /// Receive data from the device via the `upload` wire primitive.
     pub fn upload(&mut self) -> Result<(Vec<u8>, CommandResponse), ProtoError> {
         self.transport.write_all(b"upload", self.cmd_timeout)?;
-        let (len, mut info, mut text) = self.read_until_data("upload", self.cmd_timeout)?;
-        let payload = self.read_exact_bytes(len as usize, self.io_timeout)?;
-        let mut resp = self.read_until_okay("upload", self.io_timeout)?;
+        let DataHeader {
+            len,
+            trailing,
+            mut info,
+            mut text,
+        } = self.read_until_data("upload", self.cmd_timeout)?;
+        let (payload, mut resp) =
+            self.read_data_payload_and_okay("upload", len as usize, trailing)?;
         info.append(&mut resp.info);
         text.append(&mut resp.text);
         Ok((
@@ -563,23 +745,51 @@ impl<T: Transport> FastbootClient<T> {
         ))
     }
 
-    /// Read a window of bytes from a partition via `fetch:<partition>:0x<offset>:0x<size>`.
+    /// Read a single window from a partition using the standard AOSP `fetch` command.
     pub fn fetch_chunk(
         &mut self,
         partition: &str,
         offset: u64,
         size: u32,
     ) -> Result<(Vec<u8>, CommandResponse), ProtoError> {
+        self.fetch_chunk_with_format(partition, offset, size, FetchWireFormat::AospHex0x)
+    }
+
+    /// Read a single window from a partition using a specific [`FetchWireFormat`].
+    pub fn fetch_chunk_with_format(
+        &mut self,
+        partition: &str,
+        offset: u64,
+        size: u32,
+        format: FetchWireFormat,
+    ) -> Result<(Vec<u8>, CommandResponse), ProtoError> {
         if partition.is_empty() {
             return Err(ProtoError::InvalidArgument(
                 "partition name must not be empty".into(),
             ));
         }
-        let cmd = format!("fetch:{partition}:0x{offset:08x}:0x{size:08x}");
+
+        let cmd = match format {
+            FetchWireFormat::AospHex0x => {
+                format!("fetch:{partition}:0x{offset:08x}:0x{size:08x}")
+            }
+            FetchWireFormat::PlainHex => {
+                format!("fetch:{partition}:{offset:08x}:{size:08x}")
+            }
+            FetchWireFormat::ZofsThenFetch => {
+                self.send_command(&format!("getvar:zofs:{offset:08x}"))?;
+                format!("fetch:{partition}")
+            }
+        };
+
         self.transport.write_all(cmd.as_bytes(), self.cmd_timeout)?;
-        let (len, mut info, mut text) = self.read_until_data(&cmd, self.cmd_timeout)?;
-        let payload = self.read_exact_bytes(len as usize, self.io_timeout)?;
-        let mut resp = self.read_until_okay(&cmd, self.io_timeout)?;
+        let DataHeader {
+            len,
+            trailing,
+            mut info,
+            mut text,
+        } = self.read_until_data(&cmd, self.cmd_timeout)?;
+        let (payload, mut resp) = self.read_data_payload_and_okay(&cmd, len as usize, trailing)?;
         info.append(&mut resp.info);
         text.append(&mut resp.text);
         Ok((
@@ -592,18 +802,209 @@ impl<T: Transport> FastbootClient<T> {
         ))
     }
 
-    fn read_exact_bytes(&mut self, len: usize, timeout: Duration) -> Result<Vec<u8>, ProtoError> {
-        let mut out = vec![0u8; len];
-        let mut offset = 0usize;
-        while offset < len {
-            let n = self.transport.read(&mut out[offset..], timeout)?;
+    /// Stream a partition region to `writer` in bounded windows (default 32 KiB).
+    ///
+    /// Automatically negotiates the wire format on the first window (`AospHex0x` ->
+    /// `PlainHex` -> `ZofsThenFetch`) when a bootloader rejects a specific `fetch`
+    /// syntax with `FAIL`, while never swallowing transport disconnects or timeouts.
+    pub fn fetch_windowed<W: Write>(
+        &mut self,
+        partition: &str,
+        writer: &mut W,
+        opts: &FetchOptions,
+    ) -> Result<FetchReport, ProtoError> {
+        if partition.is_empty() {
+            return Err(ProtoError::InvalidArgument(
+                "partition name must not be empty".into(),
+            ));
+        }
+        if opts.chunk_size == 0 {
+            return Err(ProtoError::InvalidArgument(
+                "fetch chunk_size must be > 0".into(),
+            ));
+        }
+
+        let start = Instant::now();
+        let total_size = match opts.size {
+            Some(sz) => sz,
+            None => {
+                let part_sz = self.partition_size(partition)?;
+                part_sz.checked_sub(opts.offset).ok_or_else(|| {
+                    ProtoError::InvalidArgument(format!(
+                        "fetch offset 0x{:x} exceeds partition `{partition}` size 0x{:x}",
+                        opts.offset, part_sz
+                    ))
+                })?
+            }
+        };
+
+        if total_size == 0 {
+            writer
+                .flush()
+                .map_err(|e| ProtoError::Io(format!("flush fetch output failed: {e}")))?;
+            return Ok(FetchReport {
+                partition: partition.to_string(),
+                offset: opts.offset,
+                bytes_fetched: 0,
+                chunks: 0,
+                chunk_size: opts.chunk_size,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                wire_format: FetchWireFormat::AospHex0x,
+            });
+        }
+
+        let mut negotiated: Option<FetchWireFormat> = None;
+        let mut cur_offset = opts.offset;
+        let mut remaining = total_size;
+        let mut chunks = 0usize;
+        let mut bytes_fetched = 0u64;
+
+        while remaining > 0 {
+            let want = remaining.min(u64::from(opts.chunk_size)) as u32;
+            let (mut chunk, fmt) = if let Some(fmt) = negotiated {
+                let (data, _) = self.fetch_chunk_with_format(partition, cur_offset, want, fmt)?;
+                (data, fmt)
+            } else {
+                let mut last_fail: Option<ProtoError> = None;
+                let mut chosen = None;
+                for candidate in [
+                    FetchWireFormat::AospHex0x,
+                    FetchWireFormat::PlainHex,
+                    FetchWireFormat::ZofsThenFetch,
+                ] {
+                    match self.fetch_chunk_with_format(partition, cur_offset, want, candidate) {
+                        Ok((data, _)) => {
+                            chosen = Some((data, candidate));
+                            break;
+                        }
+                        Err(e @ ProtoError::RemoteFail { .. }) => {
+                            last_fail = Some(e);
+                        }
+                        // Never retry disconnects, timeouts, or I/O errors across formats.
+                        Err(fatal) => return Err(fatal),
+                    }
+                }
+                match chosen {
+                    Some(pair) => {
+                        negotiated = Some(pair.1);
+                        pair
+                    }
+                    None => {
+                        return Err(last_fail.unwrap_or_else(|| {
+                            ProtoError::Protocol("fetch format negotiation failed".into())
+                        }));
+                    }
+                }
+            };
+
+            if chunk.is_empty() {
+                return Err(ProtoError::SizeMismatch {
+                    expected: total_size,
+                    actual: bytes_fetched,
+                });
+            }
+
+            // For zofs-style bootloaders that always return a fixed 32 KiB block even
+            // when the final remaining tail is smaller, trim to `want`.
+            if fmt == FetchWireFormat::ZofsThenFetch && chunk.len() > want as usize {
+                chunk.truncate(want as usize);
+            }
+
+            if chunk.len() > want as usize {
+                return Err(ProtoError::SizeMismatch {
+                    expected: u64::from(want),
+                    actual: chunk.len() as u64,
+                });
+            }
+
+            writer
+                .write_all(&chunk)
+                .map_err(|e| ProtoError::Io(format!("failed writing fetched chunk: {e}")))?;
+
+            let got = chunk.len() as u64;
+            bytes_fetched += got;
+            cur_offset += got;
+            remaining -= got;
+            chunks += 1;
+
+            // If device returned fewer bytes than requested on a standard sized fetch,
+            // do not silently report success when bytes are missing.
+            if got < u64::from(want) && remaining > 0 {
+                return Err(ProtoError::SizeMismatch {
+                    expected: total_size,
+                    actual: bytes_fetched,
+                });
+            }
+        }
+
+        writer
+            .flush()
+            .map_err(|e| ProtoError::Io(format!("flush fetch output failed: {e}")))?;
+
+        Ok(FetchReport {
+            partition: partition.to_string(),
+            offset: opts.offset,
+            bytes_fetched,
+            chunks,
+            chunk_size: opts.chunk_size,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            wire_format: negotiated.unwrap_or(FetchWireFormat::AospHex0x),
+        })
+    }
+
+    fn read_data_payload_and_okay(
+        &mut self,
+        command: &str,
+        expected_len: usize,
+        trailing: Vec<u8>,
+    ) -> Result<(Vec<u8>, CommandResponse), ProtoError> {
+        let mut out = vec![0u8; expected_len];
+        let mut filled = 0usize;
+        let mut leftover: Vec<u8> = Vec::new();
+
+        if !trailing.is_empty() {
+            let take = trailing.len().min(expected_len);
+            out[..take].copy_from_slice(&trailing[..take]);
+            filled += take;
+            if trailing.len() > take {
+                leftover.extend_from_slice(&trailing[take..]);
+            }
+        }
+
+        while filled < expected_len {
+            let n = self.transport.read(&mut out[filled..], self.io_timeout)?;
             if n == 0 {
                 return Err(ProtoError::Disconnected(
                     "unexpected EOF during bulk IN transfer".into(),
                 ));
             }
-            offset += n;
+            filled += n;
         }
-        Ok(out)
+
+        if !leftover.is_empty() {
+            match parse_frame(&leftover)? {
+                ResponseFrame::Okay(message) => {
+                    return Ok((
+                        out,
+                        CommandResponse {
+                            message,
+                            info: Vec::new(),
+                            text: Vec::new(),
+                        },
+                    ));
+                }
+                ResponseFrame::Fail(message) => {
+                    return Err(ProtoError::RemoteFail {
+                        command: command.to_string(),
+                        message,
+                        info: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let resp = self.read_until_okay(command, self.io_timeout)?;
+        Ok((out, resp))
     }
 }
